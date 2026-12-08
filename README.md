@@ -1,5 +1,7 @@
 # SenseVoice Batch SRT
 
+**English** | [简体中文](README.zh-CN.md)
+
 A Windows batch transcriber that converts long livestream recordings into
 same-name SRT files using a pure CPU pipeline:
 
@@ -15,6 +17,21 @@ video/audio
 
 The application does not use CUDA, DirectML, Vulkan, Fun-ASR-Nano, GGUF, or
 llama.cpp.
+
+## Download
+
+Download the standalone Windows executable from
+[GitHub Releases v1.0.0](https://github.com/gyk321/SenseVoice-Batch-SRT/releases/tag/v1.0.0):
+
+- `SenseVoice-Batch-SRT.exe`
+- `SenseVoice-Batch-SRT.exe.sha256`
+- `config.example.json`
+
+The v1.0.0 executable SHA-256 is:
+
+```text
+E018C3A9568B09A0871E863C92B31088EA632308775E68C7D4FB8B1769DE541F
+```
 
 ## Features
 
@@ -98,7 +115,7 @@ Headless usage:
 .\.venv\Scripts\python.exe -m sensevoice_batch --headless `
   --workers 1 `
   --batch-size 8 `
-  "D:\recordings\example.flv"
+  .\recordings\example.flv
 ```
 
 The SRT is written next to the input file as `example.srt`.
@@ -162,7 +179,7 @@ The benchmark script requires `psutil` and two or more user-provided FLV files:
 
 ```powershell
 uv run --with psutil python .\scripts\benchmark_exclusive_batch.py `
-  --test-dir D:\recordings `
+  --test-dir .\recordings `
   --output .\benchmark-output
 ```
 
