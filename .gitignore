@@ -1,0 +1,45 @@
+# Python environments and caches
+.venv/
+venv/
+.venv-package/
+.uv-cache/
+.uv-python/
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Build outputs
+build/
+dist/
+*.spec.bak
+
+# Standalone binaries and local model assets
+*.exe
+*.dll
+*.onnx
+assets/sensevoice/tokens.txt
+
+# Media and generated subtitles
+*.flv
+*.mp4
+*.wav
+*.wave
+*.mp3
+*.m4a
+*.aac
+*.srt
+*.srt.tmp
+
+# Logs, temporary files, and local configuration
+*.log
+benchmark-output/
+tmp/
+batch_config.json
+config.local.json
+*.tmp
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
