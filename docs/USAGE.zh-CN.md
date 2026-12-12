@@ -19,6 +19,9 @@
 - VAD 阈值：0.58
 - 最小静音：0.4 秒
 - 最大语音段：20 秒
+- 应用层硬上限：15 秒（11–15 秒低能量点智能切分）
+- 默认语言：`zh`
+- 默认关闭 `dynaudnorm`
 
 同时运行两个工作进程时，每个进程使用 2 个推理线程和 1 个 FFmpeg 线程。
 当前 4 核 8 线程机器建议默认使用 1 路。
@@ -66,6 +69,11 @@ EXE 同目录/batch_errors.log
 --vad-model <silero_vad.onnx>
 --vad-threshold 0.58
 --vad-max-speech 20
+--hard-max-speech 15
+--language zh
+--dynaudnorm
+--no-dynaudnorm
+--postprocess-rules <rules.json>
 --error-log <path>
 --metrics-json <path>
 --force
@@ -73,3 +81,6 @@ EXE 同目录/batch_errors.log
 
 配置覆盖可以写入 EXE 同目录的 `batch_config.json`，字段见
 `config.example.json`。
+
+`hard_max_speech_duration` 设置为 `0` 或 `null` 时关闭硬上限。
+后处理规则文件默认不加载；格式见 `postprocess_rules.example.json`。

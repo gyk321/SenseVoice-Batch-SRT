@@ -42,8 +42,10 @@ Get-FileHash .\SenseVoice-Batch-SRT.exe -Algorithm SHA256
 
 - **纯 CPU 离线运行**：内置 SenseVoiceSmall INT8、Silero VAD 和 FFmpeg，不占用显存。
 - **零临时 WAV**：FFmpeg 直接输出 PCM 到内存管道，按 0.5 秒分块读取。
-- **轻量户外洗音**：使用 `aresample=async=1000,highpass=f=100,lowpass=f=7500,dynaudnorm`。
+- **轻量户外洗音**：默认使用 `aresample=async=1000,highpass=f=100,lowpass=f=7500`，
+  `dynaudnorm` 可选开启。
 - **Silero VAD**：过滤静音和底噪，保留语音段的绝对起止时间。
+- **应用层硬切**：超过 15 秒的 VAD 段会在 11–15 秒低能量点二次切分。
 - **批量解码**：单实例调用 `decode_streams()`，默认每批 8 段。
 - **默认参数**：`workers=1`、`num_threads=4`、`batch_size=8`。
 - **可选双进程**：两个独立 spawn 工作进程，每路 2 个推理线程和 1 个 FFmpeg 线程。
@@ -62,6 +64,9 @@ Get-FileHash .\SenseVoice-Batch-SRT.exe -Algorithm SHA256
 - VAD 阈值：`0.58`
 - 最小静音：`0.4` 秒
 - 最大语音段：`20.0` 秒
+- 应用层硬上限：`15.0` 秒
+- 识别语言：`zh`
+- `dynaudnorm`：关闭
 
 双路模式会强制使用：
 
@@ -160,7 +165,25 @@ $env:PYTHONPATH = "$PWD\src"
   "batch_size": 8,
   "vad_threshold": 0.58,
   "vad_min_silence_duration": 0.4,
-  "vad_max_speech_duration": 20.0
+  "vad_max_speech_duration": 20.0,
+  "hard_max_speech_duration": 15.0,
+  "language": "zh",
+  "dynaudnorm": false,
+  "postprocess_rules_path": ""
+}
+```
+
+`hard_max_speech_duration` 设为 `0` 或 `null` 可关闭应用层硬切。
+`language` 支持 `zh`、`auto`、`en`、`ja`、`ko`、`yue`。
+后处理规则示例见 `postprocess_rules.example.json`；未配置路径时不执行。
+规则按数组顺序生效，`regex=false` 为普通字符串替换，
+`regex=true` 使用正则替换：
+
+```json
+{
+  "rules": [
+    {"pattern": "皇叔", "replacement": "黄叔", "regex": false}
+  ]
 }
 ```
 
@@ -213,6 +236,13 @@ uv run --with psutil python .\scripts\verify_interrupt_resume.py `
   --source .\sample.mp3
 
 python .\scripts\validate_srt_outputs.py .\sample.srt
+```
+
+单元测试：
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+uv run --with sherpa-onnx --with numpy python -m unittest discover -s tests -v
 ```
 
 ## 运行文件

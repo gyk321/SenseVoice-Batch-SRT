@@ -36,10 +36,13 @@ E018C3A9568B09A0871E863C92B31088EA632308775E68C7D4FB8B1769DE541F
 ## Features
 
 - FFmpeg memory pipe with no intermediate WAV files.
-- Light outdoor filter chain:
-  `aresample=async=1000,highpass=f=100,lowpass=f=7500,dynaudnorm`.
+- Base outdoor filter chain:
+  `aresample=async=1000,highpass=f=100,lowpass=f=7500`.
+  Dynamic normalization is disabled by default but remains configurable.
 - Background FFmpeg stderr drain and child-process cleanup.
 - Silero VAD segmented by speech with absolute timestamps.
+- VAD output over 15 seconds is split at a low-energy point between 11 and
+  15 seconds.
 - One recognizer per worker and batched `decode_streams()` calls.
 - Default `workers=1`, `num_threads=4`, `batch_size=8`.
 - Optional two independent spawn workers, each using two inference threads
@@ -49,6 +52,8 @@ E018C3A9568B09A0871E863C92B31088EA632308775E68C7D4FB8B1769DE541F
 - Per-file failure isolation and `batch_errors.log`.
 - RTF, elapsed time, cue count, and batch summary logging.
 - Configurable model path, token path, VAD model, threshold, and segment limit.
+- Configurable `dynaudnorm`, language mode, hard speech limit, and ordered
+  post-processing replacement rules.
 
 ## Project Layout
 
@@ -198,6 +203,13 @@ uv run --with psutil python .\scripts\verify_interrupt_resume.py `
   --source .\sample.mp3
 
 python .\scripts\validate_srt_outputs.py .\sample.srt
+```
+
+Unit tests:
+
+```powershell
+$env:PYTHONPATH = "$PWD\src"
+uv run --with sherpa-onnx --with numpy python -m unittest discover -s tests -v
 ```
 
 ## Runtime Files

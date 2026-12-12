@@ -14,12 +14,18 @@ import numpy as np
 SAMPLE_RATE = 16000
 PCM_DTYPE = np.dtype("<i2")
 PCM_BYTES_PER_SECOND = SAMPLE_RATE * PCM_DTYPE.itemsize
-OUTDOOR_FILTER = (
+BASE_AUDIO_FILTER = (
     "aresample=async=1000,"
     "highpass=f=100,"
-    "lowpass=f=7500,"
-    "dynaudnorm"
+    "lowpass=f=7500"
 )
+OUTDOOR_FILTER = f"{BASE_AUDIO_FILTER},dynaudnorm"
+
+
+def build_audio_filter(dynaudnorm: bool) -> str:
+    if dynaudnorm:
+        return f"{BASE_AUDIO_FILTER},dynaudnorm"
+    return BASE_AUDIO_FILTER
 
 
 class ProcessingCancelled(RuntimeError):
@@ -88,6 +94,7 @@ def iter_ffmpeg_pcm(
     ffmpeg_threads: int,
     block_seconds: float,
     cancel_event,
+    dynaudnorm: bool = False,
 ) -> Iterator[np.ndarray]:
     block_bytes = max(
         PCM_DTYPE.itemsize,
@@ -113,7 +120,7 @@ def iter_ffmpeg_pcm(
         "-filter_threads",
         str(ffmpeg_threads),
         "-af",
-        OUTDOOR_FILTER,
+        build_audio_filter(dynaudnorm),
         "-f",
         "s16le",
         "-acodec",
@@ -224,22 +231,13 @@ def iter_media_pcm(
     ffmpeg_threads: int,
     block_seconds: float,
     cancel_event,
+    dynaudnorm: bool = False,
 ) -> Iterator[np.ndarray]:
-    if source.suffix.lower() in {".wav", ".wave"}:
-        try:
-            yield from iter_compatible_wav_pcm(
-                source,
-                block_seconds,
-                cancel_event,
-            )
-            return
-        except CompatibleWavError:
-            pass
-
     yield from iter_ffmpeg_pcm(
         ffmpeg,
         source,
         ffmpeg_threads,
         block_seconds,
         cancel_event,
+        dynaudnorm=dynaudnorm,
     )

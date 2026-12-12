@@ -7,8 +7,11 @@
   "vad_min_speech_duration": 0.25,
   "vad_min_silence_duration": 0.4,
   "vad_max_speech_duration": 20.0,
+  "hard_max_speech_duration": 15.0,
   "pcm_block_seconds": 0.5,
-  "language": "中文",
+  "language": "zh",
+  "dynaudnorm": false,
+  "postprocess_rules_path": "",
   "force": false,
   "max_retries": 1
 }

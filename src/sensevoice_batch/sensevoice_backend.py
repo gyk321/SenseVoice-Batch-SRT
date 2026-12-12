@@ -11,6 +11,12 @@ from .vad_segmenter import SpeechSegment
 LANGUAGES = {
     None: "",
     "": "",
+    "auto": "",
+    "zh": "zh",
+    "en": "en",
+    "ja": "ja",
+    "ko": "ko",
+    "yue": "yue",
     "中文": "zh",
     "自动识别": "",
     "英文": "en",

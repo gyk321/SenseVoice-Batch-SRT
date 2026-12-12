@@ -44,6 +44,7 @@ a = Analysis(
         "sensevoice_batch.batch_config",
         "sensevoice_batch.batch_processor",
         "sensevoice_batch.exclusive_worker",
+        "sensevoice_batch.postprocess",
         "sensevoice_batch.resources",
         "sensevoice_batch.sensevoice_backend",
         "sensevoice_batch.srt_output",

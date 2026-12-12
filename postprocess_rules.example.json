@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {
+      "pattern": "皇叔",
+      "replacement": "黄叔",
+      "regex": false
+    }
+  ]
+}

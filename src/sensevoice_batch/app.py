@@ -29,6 +29,14 @@ from .resources import find_ffmpeg, probe_media_duration, resource_root
 
 APP_TITLE = "SenseVoice 纯 CPU 批量字幕工具"
 BUNDLED_MODEL_LABEL = "内置 SenseVoiceSmall (model.int8.onnx)"
+LANGUAGE_OPTIONS = (
+    ("中文", "zh"),
+    ("自动识别", "auto"),
+    ("英文", "en"),
+    ("日文", "ja"),
+    ("韩语", "ko"),
+    ("粤语", "yue"),
+)
 WILDCARD = (
     "音视频文件|"
     + ";".join(f"*{suffix}" for suffix in sorted(SUPPORTED_EXTENSIONS))
@@ -260,9 +268,14 @@ class BatchFrame(wx.Frame):
         vad_row.Add(language_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         self.language_choice = wx.Choice(
             settings_panel,
-            choices=("中文", "自动识别", "英文", "日文"),
+            choices=[label for label, _code in LANGUAGE_OPTIONS],
         )
-        self.language_choice.SetSelection(0)
+        language_codes = [code for _label, code in LANGUAGE_OPTIONS]
+        self.language_choice.SetSelection(
+            language_codes.index(self.config.language)
+            if self.config.language in language_codes
+            else 0
+        )
         vad_row.Add(self.language_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 18)
 
         self.force_check = wx.CheckBox(
@@ -284,6 +297,45 @@ class BatchFrame(wx.Frame):
         vad_row.Add(self.retry_count, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         vad_row.Add(wx.StaticText(settings_panel, label="次"), 0)
         settings_box.Add(vad_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+        rules_row = wx.BoxSizer(wx.HORIZONTAL)
+        rules_label = wx.StaticText(settings_panel, label="后处理规则")
+        rules_label.SetFont(self._font(9, True))
+        rules_row.Add(
+            rules_label,
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            14,
+        )
+        self.postprocess_picker = wx.TextCtrl(
+            settings_panel,
+            value=(
+                str(self.config.postprocess_rules_path)
+                if self.config.postprocess_rules_path is not None
+                else ""
+            ),
+        )
+        self.postprocess_browse_button = wx.Button(
+            settings_panel,
+            label="选择",
+        )
+        rules_row.Add(
+            self.postprocess_picker,
+            1,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            8,
+        )
+        rules_row.Add(
+            self.postprocess_browse_button,
+            0,
+            wx.ALIGN_CENTER_VERTICAL,
+        )
+        settings_box.Add(
+            rules_row,
+            0,
+            wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM,
+            10,
+        )
 
         error_row = wx.BoxSizer(wx.HORIZONTAL)
         error_label = wx.StaticText(settings_panel, label="错误日志")
@@ -364,6 +416,10 @@ class BatchFrame(wx.Frame):
         self.up_button.Bind(wx.EVT_BUTTON, lambda _event: self._move_selected(-1))
         self.down_button.Bind(wx.EVT_BUTTON, lambda _event: self._move_selected(1))
         self.model_browse_button.Bind(wx.EVT_BUTTON, self._browse_model)
+        self.postprocess_browse_button.Bind(
+            wx.EVT_BUTTON,
+            self._browse_postprocess_rules,
+        )
         self.error_log_browse_button.Bind(wx.EVT_BUTTON, self._browse_error_log)
         self.start_button.Bind(wx.EVT_BUTTON, self._start_batch)
         self.stop_button.Bind(wx.EVT_BUTTON, self._stop_batch)
@@ -384,6 +440,8 @@ class BatchFrame(wx.Frame):
             self.language_choice,
             self.force_check,
             self.retry_count,
+            self.postprocess_picker,
+            self.postprocess_browse_button,
             self.error_log_picker,
             self.error_log_browse_button,
         ]
@@ -573,6 +631,17 @@ class BatchFrame(wx.Frame):
             self.error_log_picker.SetValue(dialog.GetPath())
         dialog.Destroy()
 
+    def _browse_postprocess_rules(self, _event=None) -> None:
+        dialog = wx.FileDialog(
+            self,
+            message="选择后处理规则 JSON",
+            wildcard="JSON 规则|*.json|所有文件|*.*",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+        )
+        if dialog.ShowModal() == wx.ID_OK:
+            self.postprocess_picker.SetValue(dialog.GetPath())
+        dialog.Destroy()
+
     def _retry_failed(self, _event=None) -> None:
         if self.running:
             return
@@ -588,18 +657,19 @@ class BatchFrame(wx.Frame):
         self._start_batch(rows_to_run=failed_rows)
 
     def _build_config(self) -> BatchConfig:
-        language = {
-            0: "中文",
-            1: "自动识别",
-            2: "英文",
-            3: "日文",
-        }.get(self.language_choice.GetSelection(), "中文")
+        selection = self.language_choice.GetSelection()
+        language = (
+            LANGUAGE_OPTIONS[selection][1]
+            if 0 <= selection < len(LANGUAGE_OPTIONS)
+            else "zh"
+        )
         model_value = self.model_picker.GetValue().strip()
         model_path = (
             self.config.model_path
             if model_value == BUNDLED_MODEL_LABEL
             else Path(model_value)
         )
+        rules_value = self.postprocess_picker.GetValue().strip()
         config = BatchConfig(
             model_path=model_path,
             tokens_path=self.config.tokens_path,
@@ -611,8 +681,15 @@ class BatchFrame(wx.Frame):
             vad_min_speech_duration=self.config.vad_min_speech_duration,
             vad_min_silence_duration=self.config.vad_min_silence_duration,
             vad_max_speech_duration=self.max_speech_spin.GetValue(),
+            hard_max_speech_duration=(
+                self.config.hard_max_speech_duration
+            ),
             pcm_block_seconds=self.config.pcm_block_seconds,
             language=language,
+            dynaudnorm=self.config.dynaudnorm,
+            postprocess_rules_path=(
+                Path(rules_value) if rules_value else None
+            ),
             force=self.force_check.GetValue(),
             max_retries=self.retry_count.GetValue(),
         )
@@ -637,6 +714,16 @@ class BatchFrame(wx.Frame):
             if not path.is_file():
                 wx.MessageBox(f"文件不存在：\n{path}", APP_TITLE, wx.ICON_ERROR)
                 return
+        if (
+            config.postprocess_rules_path is not None
+            and not config.postprocess_rules_path.is_file()
+        ):
+            wx.MessageBox(
+                f"后处理规则不存在：\n{config.postprocess_rules_path}",
+                APP_TITLE,
+                wx.ICON_ERROR,
+            )
+            return
 
         if rows_to_run is None:
             self.results.clear()
@@ -660,7 +747,10 @@ class BatchFrame(wx.Frame):
             f"\n开始纯 CPU 批量转写：{self.running_total} 个文件，"
             f"{config.workers} 路 × {config.num_threads} 线程，"
             f"batch_size={config.batch_size}，"
-            f"VAD={config.vad_threshold:.2f}。"
+            f"VAD={config.vad_threshold:.2f}，"
+            f"language={config.language}，"
+            f"dynaudnorm={config.dynaudnorm}，"
+            f"hard_max={config.hard_max_speech_duration}。"
         )
 
         processor = ExclusiveBatchProcessor(
@@ -869,8 +959,14 @@ def _configured_headless_config(args, root: Path) -> BatchConfig:
         config.vad_threshold = args.vad_threshold
     if args.vad_max_speech is not None:
         config.vad_max_speech_duration = args.vad_max_speech
+    if args.hard_max_speech is not None:
+        config.hard_max_speech_duration = args.hard_max_speech
     if args.language is not None:
         config.language = args.language
+    if args.dynaudnorm is not None:
+        config.dynaudnorm = args.dynaudnorm
+    if args.postprocess_rules is not None:
+        config.postprocess_rules_path = Path(args.postprocess_rules)
     if args.force is not None:
         config.force = args.force
     if args.max_retries is not None:
@@ -902,7 +998,22 @@ def run_headless(argv: list[str]) -> int:
         type=float,
         default=None,
     )
-    parser.add_argument("--language")
+    parser.add_argument(
+        "--hard-max-speech",
+        type=float,
+        default=None,
+        help="应用层硬上限秒数；0 表示关闭。",
+    )
+    parser.add_argument(
+        "--language",
+        help="zh、auto、en、ja、ko 或 yue。",
+    )
+    parser.add_argument(
+        "--dynaudnorm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--postprocess-rules")
     parser.add_argument("--error-log")
     parser.add_argument("--config")
     parser.add_argument("--metrics-json")
@@ -954,6 +1065,15 @@ def run_headless(argv: list[str]) -> int:
             "ffmpeg_threads": config.ffmpeg_threads,
             "batch_size": config.batch_size,
             "vad_threshold": config.vad_threshold,
+            "vad_max_speech_duration": config.vad_max_speech_duration,
+            "hard_max_speech_duration": config.hard_max_speech_duration,
+            "language": config.language,
+            "dynaudnorm": config.dynaudnorm,
+            "postprocess_rules_path": (
+                str(config.postprocess_rules_path)
+                if config.postprocess_rules_path is not None
+                else None
+            ),
             "results": {
                 str(index): {
                     "source": str(item.source),

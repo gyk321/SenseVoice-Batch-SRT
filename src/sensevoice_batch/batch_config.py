@@ -12,6 +12,25 @@ DEFAULT_VAD_THRESHOLD = 0.58
 DEFAULT_VAD_MIN_SPEECH_DURATION = 0.25
 DEFAULT_VAD_MIN_SILENCE_DURATION = 0.4
 DEFAULT_VAD_MAX_SPEECH_DURATION = 20.0
+DEFAULT_HARD_MAX_SPEECH_DURATION = 15.0
+DEFAULT_LANGUAGE = "zh"
+DEFAULT_DYNAUDNORM = False
+
+LANGUAGE_ALIASES = {
+    "": "auto",
+    "auto": "auto",
+    "自动识别": "auto",
+    "zh": "zh",
+    "中文": "zh",
+    "en": "en",
+    "英文": "en",
+    "ja": "ja",
+    "日文": "ja",
+    "ko": "ko",
+    "韩语": "ko",
+    "yue": "yue",
+    "粤语": "yue",
+}
 
 
 def application_dir(root: Path) -> Path:
@@ -35,8 +54,13 @@ class BatchConfig:
     vad_min_speech_duration: float = DEFAULT_VAD_MIN_SPEECH_DURATION
     vad_min_silence_duration: float = DEFAULT_VAD_MIN_SILENCE_DURATION
     vad_max_speech_duration: float = DEFAULT_VAD_MAX_SPEECH_DURATION
+    hard_max_speech_duration: float | None = (
+        DEFAULT_HARD_MAX_SPEECH_DURATION
+    )
     pcm_block_seconds: float = 0.5
-    language: str = "中文"
+    language: str = DEFAULT_LANGUAGE
+    dynaudnorm: bool = DEFAULT_DYNAUDNORM
+    postprocess_rules_path: Path | None = None
     force: bool = False
     max_retries: int = 1
 
@@ -60,12 +84,42 @@ class BatchConfig:
             self.vad_min_speech_duration,
             min(28.0, float(self.vad_max_speech_duration)),
         )
+        if self.hard_max_speech_duration is None:
+            self.hard_max_speech_duration = None
+        else:
+            hard_max = float(self.hard_max_speech_duration)
+            self.hard_max_speech_duration = (
+                None
+                if hard_max <= 0
+                else max(5.0, min(60.0, hard_max))
+            )
         self.pcm_block_seconds = max(0.1, min(2.0, float(self.pcm_block_seconds)))
+        language_value = str(self.language or "").strip().lower()
+        normalized_language = LANGUAGE_ALIASES.get(language_value)
+        if normalized_language is None:
+            raise ValueError(
+                f"不支持的 language: {language_value!r}；"
+                "可用值包括 zh、auto、en、ja、ko、yue。"
+            )
+        self.language = normalized_language
+        if isinstance(self.dynaudnorm, str):
+            dynaudnorm = self.dynaudnorm.strip().lower()
+            if dynaudnorm not in {"true", "false"}:
+                raise ValueError(
+                    "dynaudnorm 必须是布尔值或 true/false 字符串。"
+                )
+            self.dynaudnorm = dynaudnorm == "true"
+        else:
+            self.dynaudnorm = bool(self.dynaudnorm)
         self.max_retries = max(0, min(3, int(self.max_retries)))
         self.model_path = self.model_path.resolve()
         self.tokens_path = self.tokens_path.resolve()
         self.vad_model_path = self.vad_model_path.resolve()
         self.error_log_path = self.error_log_path.resolve()
+        if self.postprocess_rules_path is not None:
+            self.postprocess_rules_path = (
+                self.postprocess_rules_path.resolve()
+            )
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -77,6 +131,11 @@ class BatchConfig:
             "error_log_path",
         ):
             data[key] = str(data[key])
+        data["postprocess_rules_path"] = (
+            str(self.postprocess_rules_path)
+            if self.postprocess_rules_path is not None
+            else None
+        )
         return data
 
     @classmethod
@@ -84,10 +143,20 @@ class BatchConfig:
         cls,
         data: dict[str, Any],
         root: Path,
+        base_directory: Path | None = None,
     ) -> "BatchConfig":
         base = default_batch_config(root)
         for key, value in data.items():
             if not hasattr(base, key):
+                continue
+            if key == "postprocess_rules_path":
+                if value in (None, ""):
+                    setattr(base, key, None)
+                    continue
+                path = Path(value).expanduser()
+                if not path.is_absolute():
+                    path = (base_directory or Path.cwd()) / path
+                setattr(base, key, path)
                 continue
             if key in {
                 "model_path",
@@ -95,7 +164,10 @@ class BatchConfig:
                 "vad_model_path",
                 "error_log_path",
             }:
-                setattr(base, key, Path(value).expanduser())
+                path = Path(value).expanduser()
+                if not path.is_absolute():
+                    path = (base_directory or Path.cwd()) / path
+                setattr(base, key, path)
             else:
                 setattr(base, key, value)
         return base.normalize()
@@ -126,4 +198,8 @@ def load_batch_config(
     data = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("batch_config.json 顶层必须是 JSON 对象。")
-    return BatchConfig.from_dict(data, root)
+    return BatchConfig.from_dict(
+        data,
+        root,
+        base_directory=config_path.parent,
+    )

@@ -18,6 +18,10 @@ def clean_caption_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def has_visible_text(text: str) -> bool:
+    return any(character.isalnum() for character in text)
+
+
 def format_timestamp(seconds: float) -> str:
     milliseconds = max(0, int(round(seconds * 1000)))
     hours, remainder = divmod(milliseconds, 3_600_000)
@@ -83,7 +87,7 @@ class AtomicSrtWriter:
         if self._file is None:
             raise RuntimeError("SRT writer 尚未打开。")
         content = clean_caption_text(text)
-        if not content:
+        if not content or not has_visible_text(content):
             return False
         if end <= start:
             end = start + 0.2

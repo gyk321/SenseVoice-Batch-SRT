@@ -4,8 +4,17 @@ import time
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .postprocess import (
+    apply_postprocess_rules,
+    load_postprocess_rules,
+)
 from .sensevoice_backend import DecodedSpeech, SenseVoiceEngine
-from .srt_output import AtomicSrtWriter, clean_caption_text, srt_paths
+from .srt_output import (
+    AtomicSrtWriter,
+    clean_caption_text,
+    has_visible_text,
+    srt_paths,
+)
 from .streaming_media import iter_media_pcm
 from .vad_segmenter import SileroVadSegmenter, SpeechSegment
 
@@ -44,6 +53,7 @@ def iter_decoded_cues(
 
     current: list[str] = []
     current_start = pairs[0][1]
+    pending: tuple[float, float, str] | None = None
     for index, (token, timestamp) in enumerate(pairs):
         current.append(token)
         is_last = index == len(pairs) - 1
@@ -75,11 +85,24 @@ def iter_decoded_cues(
                     timestamp + 0.5,
                     pairs[index + 1][1],
                 )
-            yield current_start, max(current_start + 0.05, end), content
+            cue_start = current_start
+            cue_end = max(cue_start + 0.05, end)
+            if has_visible_text(content):
+                if pending is not None:
+                    yield pending
+                pending = (cue_start, cue_end, content)
+            elif pending is not None:
+                pending = (
+                    pending[0],
+                    max(pending[1], cue_end),
+                    pending[2] + content,
+                )
 
         if not is_last:
             current = []
             current_start = pairs[index + 1][1]
+    if pending is not None:
+        yield pending
 
 
 class ExclusiveAsrWorker:
@@ -101,6 +124,19 @@ class ExclusiveAsrWorker:
             num_threads=int(config["num_threads"]),
             language=config.get("language"),
         )
+        self.postprocess_rules = load_postprocess_rules(
+            config.get("postprocess_rules_path")
+        )
+        if self.postprocess_rules:
+            self.emit(
+                {
+                    "type": "log",
+                    "message": (
+                        "已加载 "
+                        f"{len(self.postprocess_rules)} 条后处理规则。"
+                    ),
+                }
+            )
 
     def warm_up(self) -> None:
         self.engine._load()
@@ -116,6 +152,9 @@ class ExclusiveAsrWorker:
         source = Path(task["source"])
         task_id = int(task["id"])
         duration = task.get("duration")
+        hard_max_speech = self.config.get(
+            "hard_max_speech_duration"
+        )
         final_path, _temporary_path = srt_paths(source)
         writer = AtomicSrtWriter(source)
         vad = SileroVadSegmenter(
@@ -129,6 +168,11 @@ class ExclusiveAsrWorker:
             ),
             max_speech_duration=float(
                 self.config["vad_max_speech_duration"]
+            ),
+            hard_max_speech_duration=(
+                float(hard_max_speech)
+                if hard_max_speech is not None
+                else None
             ),
         )
         batch_size = int(self.config["batch_size"])
@@ -182,6 +226,10 @@ class ExclusiveAsrWorker:
             asr_seconds += time.perf_counter() - batch_started
             for decoded in decoded_batch:
                 for start, end, text in iter_decoded_cues(decoded):
+                    text = apply_postprocess_rules(
+                        text,
+                        self.postprocess_rules,
+                    )
                     if writer.add_cue(start, end, text):
                         cue_count += 1
             segment_batch.clear()
@@ -195,6 +243,9 @@ class ExclusiveAsrWorker:
                     ffmpeg_threads=int(self.config["ffmpeg_threads"]),
                     block_seconds=float(self.config["pcm_block_seconds"]),
                     cancel_event=cancel_event,
+                    dynaudnorm=bool(
+                        self.config.get("dynaudnorm", False)
+                    ),
                 ):
                     processed_samples += block.size
                     for segment in vad.accept(block):
