@@ -63,6 +63,11 @@ class BatchConfig:
     dynaudnorm: bool = DEFAULT_DYNAUDNORM
     postprocess_rules_path: Path | None = None
     candidate_target_words: list[str] = field(default_factory=list)
+    candidate_auto_merge: bool = False
+    llm_api_base: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout: float = 45.0
     force: bool = False
     max_retries: int = 1
 
@@ -134,6 +139,14 @@ class BatchConfig:
                 for word in raw_target_words
                 if isinstance(word, str) and word.strip()
             )
+        )
+        self.candidate_auto_merge = bool(self.candidate_auto_merge)
+        self.llm_api_base = str(self.llm_api_base or "").strip()
+        self.llm_api_key = str(self.llm_api_key or "").strip()
+        self.llm_model = str(self.llm_model or "").strip()
+        self.llm_timeout = max(
+            5.0,
+            min(300.0, float(self.llm_timeout)),
         )
         return self
 

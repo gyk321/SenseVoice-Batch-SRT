@@ -10,11 +10,17 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from pypinyin import Style, lazy_pinyin
+from pypinyin.phrases_dict import phrases_dict
 
 from .postprocess import (
+    SPACE_CLEANUP_PATTERN,
     apply_postprocess_rules,
+    ignored_candidates_path,
+    load_ignored_candidates,
     load_postprocess_rules,
 )
+
+SPACE_RULE_PATTERN = SPACE_CLEANUP_PATTERN
 
 
 TIMELINE_PATTERN = re.compile(
@@ -34,6 +40,21 @@ ENGLISH_TOKEN_PATTERN = re.compile(
 MIXED_CJK_LATIN_PATTERN = re.compile(
     r"[\u3400-\u9fff][A-Za-z]{1,2}[\u3400-\u9fff]"
 )
+# `phrases_dict` is supplemented only for a few common subtitle words that
+# are absent from its phrase table. Keep this list small: a generated string
+# should not become "legitimate" merely because it occurs in the corpus.
+SUPPLEMENTAL_COMMON_WORDS = {
+    "皇叔",
+    "美眉",
+    "直播间",
+    "弹幕",
+    "房管",
+    "道歉",
+    "切片",
+    "锅盖",
+    "小妍",
+    "冷水鱼",
+}
 
 
 @dataclass(frozen=True)
@@ -42,6 +63,7 @@ class Cue:
     index: int
     time: str
     text: str
+    source_text: str | None = None
 
 
 def parse_srt(path: Path, root: Path) -> list[Cue]:
@@ -113,6 +135,62 @@ def _one_character_difference(left: str, right: str) -> bool:
     )
 
 
+def _is_common_chinese_word(
+    value: str,
+) -> bool:
+    return (
+        value in SUPPLEMENTAL_COMMON_WORDS
+        or value in phrases_dict
+    )
+
+
+def _context_rule(item: dict) -> dict | None:
+    for context in item.get("contexts", []):
+        text = context["text"]
+        wrong = item["wrong"]
+        found = text.find(wrong)
+        if found < 0:
+            continue
+        prefix = ""
+        suffix = ""
+        if found > 0 and "\u3400" <= text[found - 1] <= "\u9fff":
+            prefix = re.escape(text[found - 1])
+        after = found + len(wrong)
+        if after < len(text) and "\u3400" <= text[after] <= "\u9fff":
+            suffix = re.escape(text[after])
+        if prefix or suffix:
+            return {
+                "pattern": (
+                    f"(?<={prefix}){re.escape(wrong)}(?={suffix})"
+                ),
+                "replacement": item["suggested"],
+                "regex": True,
+            }
+    return None
+
+
+def _rule_match_count(rule: dict, cues: list[Cue]) -> int:
+    if rule["regex"]:
+        pattern = re.compile(rule["pattern"])
+        return sum(len(pattern.findall(cue.text)) for cue in cues)
+    return sum(cue.text.count(rule["pattern"]) for cue in cues)
+
+
+def _rule_example(rule: dict, item: dict) -> tuple[str, str]:
+    before = item["contexts"][0]["text"] if item["contexts"] else ""
+    if not before:
+        return "", ""
+    if rule["regex"]:
+        after = re.sub(
+            rule["pattern"],
+            rule["replacement"],
+            before,
+        )
+    else:
+        after = before.replace(rule["pattern"], rule["replacement"])
+    return before, after
+
+
 def _append_context(
     mapping: dict[str, list[dict[str, str]]],
     key: str,
@@ -129,7 +207,7 @@ def _append_context(
             {
                 "file": cue.file,
                 "time": cue.time,
-                "text": cue.text,
+                "text": cue.source_text or cue.text,
             }
         )
 
@@ -285,7 +363,7 @@ def _english_candidates(cues: list[Cue]) -> list[dict]:
                     {
                         "file": cue.file,
                         "time": cue.time,
-                        "text": cue.text,
+                        "text": cue.source_text or cue.text,
                     }
                 )
 
@@ -332,7 +410,7 @@ def _english_candidates(cues: list[Cue]) -> list[dict]:
                         {
                             "file": cue.file,
                             "time": cue.time,
-                            "text": cue.text,
+                            "text": cue.source_text or cue.text,
                         }
                     ],
                     "note": "汉字之间夹杂 1–2 个字母，可能是英文品牌或误识。",
@@ -370,7 +448,7 @@ def _format_candidates(cues: list[Cue]) -> tuple[list[dict], list[dict]]:
                     {
                         "file": cue.file,
                         "time": cue.time,
-                        "text": cue.text,
+                        "text": cue.source_text or cue.text,
                     }
                 )
         for match in FOREIGN_SCRIPT_PATTERN.finditer(cue.text):
@@ -393,7 +471,7 @@ def _format_candidates(cues: list[Cue]) -> tuple[list[dict], list[dict]]:
                     {
                         "file": cue.file,
                         "time": cue.time,
-                        "text": cue.text,
+                        "text": cue.source_text or cue.text,
                     }
                 )
     space_rows = sorted(
@@ -409,98 +487,223 @@ def _format_candidates(cues: list[Cue]) -> tuple[list[dict], list[dict]]:
     return space_rows, foreign_rows
 
 
-def _build_draft_rules(
+def _classify_candidates(
     target_candidates: list[dict],
     unsupervised: list[dict],
     english: list[dict],
     space_rows: list[dict],
-) -> list[dict]:
-    rules: list[tuple[int, int, dict]] = []
-    if space_rows:
-        rules.append(
-            (
-                0,
-                0,
-                {
-                    "pattern": (
-                        r"(?<=[\u3400-\u9fff])[ \t]+"
-                        r"(?=[\u3400-\u9fff])"
-                    ),
+    foreign_rows: list[dict],
+    _targets: list[str],
+    cues: list[Cue],
+) -> tuple[list[dict], list[dict]]:
+    candidates: list[dict] = []
+    for item in space_rows:
+        candidates.append(
+            {
+                **item,
+                "tier": "A",
+                "tier_reason": "汉字间空格清理",
+                "in_dictionary": False,
+                "rule": {
+                    "pattern": SPACE_CLEANUP_PATTERN,
                     "replacement": "",
                     "regex": True,
                 },
-            )
+            }
         )
-
-    for item in english:
-        if (
-            item["category"] == "english_case"
-            and item.get("canonical_count", 0) >= 5
-            and item["count"] >= 2
-            and any(character.isupper() for character in item["suggested"])
-            and item.get("canonical_count", 0) >= item["count"] * 2
-        ):
-            rules.append(
-                (
-                    1,
-                    -len(item["wrong"]),
-                    {
-                        "pattern": (
-                            rf"(?<![A-Za-z]){re.escape(item['wrong'])}"
-                            r"(?![A-Za-z])"
-                        ),
-                        "replacement": item["suggested"],
-                        "regex": True,
-                    },
-                )
-            )
-
     for item in target_candidates:
-        if (
+        in_dictionary = _is_common_chinese_word(item["wrong"])
+        common = (
+            len(item["wrong"]) == 2
+            or in_dictionary
+        )
+        exact_long = (
             len(item["wrong"]) >= 3
-            and item["count"] >= 2
+            and not common
             and item["phonetic"] == "exact"
-        ):
-            rules.append(
-                (
-                    2,
-                    -len(item["wrong"]),
-                    {
-                        "pattern": item["wrong"],
-                        "replacement": item["suggested"],
-                        "regex": False,
-                    },
-                )
-            )
-
+        )
+        rule = (
+            {
+                "pattern": item["wrong"],
+                "replacement": item["suggested"],
+                "regex": False,
+            }
+            if exact_long
+            else _context_rule(item)
+        )
+        candidates.append(
+            {
+                **item,
+                "tier": "B" if common or not exact_long else "A",
+                "in_dictionary": in_dictionary,
+                "tier_reason": (
+                    "2 字词或标准词典合法词"
+                    if common
+                    else (
+                        "3 字以上精确同音且不在标准词典"
+                        if exact_long
+                        else "模糊音候选"
+                    )
+                ),
+                "rule": rule,
+            }
+        )
     for item in unsupervised:
-        if (
-            len(item["wrong"]) == 4
+        in_dictionary = _is_common_chinese_word(item["wrong"])
+        common = in_dictionary
+        strong_exact = (
+            len(item["wrong"]) >= 3
+            and not common
+            and item["phonetic"] == "exact"
             and item["count"] >= 2
             and item["anchor_count"] >= item["count"] * 4
-            and item["phonetic"] == "exact"
-        ):
-            rules.append(
-                (
-                    2,
-                    -len(item["wrong"]),
-                    {
-                        "pattern": item["wrong"],
-                        "replacement": item["suggested"],
-                        "regex": False,
-                    },
+        )
+        rule = None
+        if strong_exact:
+            rule = {
+                "pattern": item["wrong"],
+                "replacement": item["suggested"],
+                "regex": False,
+            }
+        candidates.append(
+            {
+                **item,
+                "tier": "A" if strong_exact else "B",
+                "in_dictionary": in_dictionary,
+                "tier_reason": (
+                    "无监督高置信 3 字以上精确同音变体"
+                    if strong_exact
+                    else "无监督低频同音变体"
+                ),
+                "rule": rule,
+            }
+        )
+    for item in english:
+        rule = None
+        tier = "B"
+        reason = "英文或中英混排需复核"
+        if item["category"] == "english_case":
+            rule = {
+                "pattern": (
+                    rf"(?<![A-Za-z]){re.escape(item['wrong'])}"
+                    r"(?![A-Za-z])"
+                ),
+                "replacement": item["suggested"],
+                "regex": True,
+            }
+            if (
+                item.get("canonical_count", 0) >= 5
+                and item["count"] >= 2
+                and any(
+                    character.isupper()
+                    for character in item["suggested"]
                 )
-            )
+                and item.get("canonical_count", 0)
+                >= item["count"] * 2
+            ):
+                tier = "A"
+                reason = "高置信英文大小写统一"
+        elif item["category"] == "english_abbreviation":
+            rule = {
+                "pattern": (
+                    rf"(?<![A-Za-z]){re.escape(item['wrong'])}"
+                    r"(?![A-Za-z])"
+                ),
+                "replacement": item["suggested"],
+                "regex": True,
+            }
+        candidates.append(
+            {
+                **item,
+                "tier": tier,
+                "in_dictionary": False,
+                "tier_reason": reason,
+                "rule": rule,
+            }
+        )
+    for item in foreign_rows:
+        candidates.append(
+            {
+                **item,
+                "tier": "B",
+                "in_dictionary": False,
+                "tier_reason": "外语残留需人工判断",
+                "rule": None,
+            }
+        )
 
     result: list[dict] = []
-    seen: set[tuple[str, str, bool]] = set()
-    for _group, _length, rule in sorted(rules, key=lambda value: value[:2]):
-        key = (rule["pattern"], rule["replacement"], rule["regex"])
-        if key in seen or len(rule["pattern"]) <= 1:
+    seen: set[tuple[str, str, str]] = set()
+    for index, item in enumerate(candidates, 1):
+        key = (
+            item.get("category", ""),
+            item["wrong"],
+            item["suggested"],
+        )
+        if key in seen:
             continue
         seen.add(key)
-        result.append(rule)
-    return result
+        rule = item.get("rule")
+        if rule is not None:
+            try:
+                if rule["regex"]:
+                    re.compile(rule["pattern"])
+                if not rule["regex"] and len(rule["pattern"]) <= 1:
+                    rule = None
+            except re.error:
+                rule = None
+        matches = _rule_match_count(rule, cues) if rule else 0
+        before, after = _rule_example(rule, item) if rule else ("", "")
+        contexts = list(item.get("contexts") or [])
+        result.append(
+            {
+                **item,
+                "id": f"cand_{index:03d}",
+                "candidate": item["wrong"],
+                "suggested_target": item["suggested"],
+                "match_type": (
+                    item.get("phonetic")
+                    or item.get("category", "")
+                ),
+                "in_dictionary": bool(
+                    item.get("in_dictionary", False)
+                ),
+                "samples": contexts,
+                "contexts": contexts,
+                "rule": rule,
+                "matches": matches,
+                "before": before,
+                "after": after,
+                "approved": item["tier"] == "A" and rule is not None,
+            }
+        )
+
+    rules: list[tuple[int, int, dict]] = []
+    for item in result:
+        rule = item.get("rule")
+        if item["tier"] != "A" or rule is None:
+            continue
+        group = 0 if (
+            rule["regex"]
+            and rule["pattern"] == SPACE_CLEANUP_PATTERN
+        ) else (
+            1 if rule["regex"] else 2
+        )
+        rules.append((group, -len(rule["pattern"]), rule))
+
+    draft: list[dict] = []
+    seen_rules: set[tuple[str, str, bool]] = set()
+    for _group, _length, rule in sorted(rules, key=lambda value: value[:2]):
+        key = (
+            rule["pattern"],
+            rule["replacement"],
+            rule["regex"],
+        )
+        if key in seen_rules or len(rule["pattern"]) <= 1:
+            continue
+        seen_rules.add(key)
+        draft.append(rule)
+    return result, draft
 
 
 def _count_rule_matches(text: str, rule: dict) -> int:
@@ -530,15 +733,19 @@ def _candidate_section(
         return lines
     lines.extend(
         [
-            "| 次数 | 疑似错词 | 建议目标词 | 置信/说明 |",
-            "|---:|---|---|---|",
+            "| 分级 | 词典 | 次数 | 疑似错词 | 建议目标词 | 命中 | 说明 |",
+            "|---:|:---:|---:|---|---|---:|---|",
         ]
     )
     for row in rows:
         note = row.get("note") or row.get("phonetic", "")
         lines.append(
-            f"| {row['count']} | `{row['wrong']}` | "
-            f"`{row['suggested']}` | {note} |"
+            f"| {row.get('tier', '')} | "
+            f"{'是' if row.get('in_dictionary') else '否'} | "
+            f"{row['count']} | "
+            f"`{row['wrong']}` | `{row['suggested']}` | "
+            f"{row.get('matches', 0)} | "
+            f"{row.get('tier_reason', '')} {note} |"
         )
         lines.extend(_context_markdown(row["contexts"]))
         lines.append("")
@@ -570,7 +777,16 @@ def mine_srt_files(
     except ValueError:
         common_root = files[0].parent
 
-    existing_rules = load_postprocess_rules(rules_path)
+    rules_file = (
+        Path(rules_path).expanduser().resolve()
+        if rules_path is not None and str(rules_path).strip()
+        else None
+    )
+    existing_rules = load_postprocess_rules(
+        rules_file
+        if rules_file is not None and rules_file.is_file()
+        else None
+    )
     cues: list[Cue] = []
     for path in files:
         for cue in parse_srt(path, common_root):
@@ -583,6 +799,7 @@ def mine_srt_files(
                         cue.text,
                         existing_rules,
                     ),
+                    source_text=cue.text,
                 )
             )
     if progress:
@@ -597,15 +814,40 @@ def mine_srt_files(
     unsupervised = _unsupervised_candidates(cues)
     english = _english_candidates(cues)
     spaces, foreign = _format_candidates(cues)
-    draft_rules = _build_draft_rules(
+    review_candidates, draft_rules = _classify_candidates(
         target_candidates,
         unsupervised,
         english,
         spaces,
+        foreign,
+        targets,
+        cues,
     )
+    ignored = load_ignored_candidates(rules_file)
+    ignored_filtered = [
+        item
+        for item in review_candidates
+        if (item["wrong"], item["suggested"]) in ignored
+    ]
+    review_candidates = [
+        item
+        for item in review_candidates
+        if (item["wrong"], item["suggested"]) not in ignored
+    ]
+    visible_rule_keys = {
+        (item["rule"]["pattern"], item["rule"]["replacement"])
+        for item in review_candidates
+        if item.get("rule") is not None
+    }
+    draft_rules = [
+        rule
+        for rule in draft_rules
+        if (rule["pattern"], rule["replacement"]) in visible_rule_keys
+    ]
 
     output_dir.mkdir(parents=True, exist_ok=True)
     draft_path = output_dir / "draft_rules.json"
+    review_path = output_dir / "review_candidates.json"
     draft_path.write_text(
         json.dumps(
             {"rules": draft_rules},
@@ -615,6 +857,24 @@ def mine_srt_files(
         encoding="utf-8",
     )
     load_postprocess_rules(draft_path)
+    review_path.write_text(
+        json.dumps(
+            {
+                "rules_file": str(rules_file) if rules_file else None,
+                "safe_write_enabled": bool(rules_file),
+                "ignored_path": (
+                    str(ignored_candidates_path(rules_file))
+                    if rules_file
+                    else None
+                ),
+                "ignored_filtered_count": len(ignored_filtered),
+                "candidates": review_candidates,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     lines = [
         "# SRT 错词候选报告",
@@ -622,28 +882,56 @@ def mine_srt_files(
         f"- 扫描来源：{source_label or common_root}",
         f"- 文件数：{len(files)}",
         f"- 字幕条数：{len(cues)}",
-        f"- 已有规则：`{rules_path or '无'}`",
+        f"- 已有规则：`{rules_file or '无'}`",
+        (
+            "- 忽略名单："
+            f"`{ignored_candidates_path(rules_file)}`"
+            if rules_file
+            else "- 忽略名单：未配置"
+        ),
+        f"- 已过滤忽略候选：{len(ignored_filtered)}",
         f"- 目标词：{', '.join(targets) or '未指定'}",
         "",
     ]
     lines += _candidate_section(
         "1. 目标词同音/近音候选",
-        target_candidates,
+        [
+            item
+            for item in review_candidates
+            if item["category"] == "target_homophone"
+        ],
         "基于精确拼音和项目指定的模糊音规则。",
     )
     lines += _candidate_section(
         "2. 无监督 3–4 字同音变体",
-        unsupervised,
+        [
+            item
+            for item in review_candidates
+            if item["category"] == "unsupervised_homophone"
+        ],
         "以高频形式作为锚点，低频形式仍需人工确认。",
     )
     lines += _candidate_section(
         "3. 英文大小写与中英混排",
-        english,
+        [
+            item
+            for item in review_candidates
+            if item["category"]
+            in {
+                "english_case",
+                "english_abbreviation",
+                "cjk_latin_mix",
+            }
+        ],
         "大小写替换只在报告中自动建议，草稿仅收录高置信项。",
     )
     lines += _candidate_section(
         "4. 格式与外语残留",
-        spaces + foreign,
+        [
+            item
+            for item in review_candidates
+            if item["category"] in {"han_space", "foreign_script"}
+        ],
         "外语残留不会自动进入草稿；汉字间空格会优先进入格式化规则。",
     )
     (output_dir / "candidates_report.md").write_text(
@@ -743,11 +1031,8 @@ def mine_srt_files(
         encoding="utf-8",
     )
 
-    all_candidates = (
-        target_candidates + unsupervised + english + spaces + foreign
-    )
     top = sorted(
-        all_candidates,
+        review_candidates,
         key=lambda value: (value["priority"], value["count"]),
         reverse=True,
     )[:15]
@@ -757,6 +1042,23 @@ def mine_srt_files(
         "srt_files": len(files),
         "cue_count": len(cues),
         "draft_rule_count": len(draft_rules),
+        "review_candidates": review_candidates,
+        "review_candidates_path": str(review_path),
+        "tier_a_count": sum(
+            item["tier"] == "A" for item in review_candidates
+        ),
+        "tier_b_count": sum(
+            item["tier"] == "B" for item in review_candidates
+        ),
+        "ignored_candidates_path": (
+            str(ignored_candidates_path(rules_file))
+            if rules_file
+            else None
+        ),
+        "ignored_filtered_count": len(ignored_filtered),
+        "rules_path": str(rules_file) if rules_file else None,
+        "target_words": targets,
+        "corpus_texts": [cue.text for cue in cues],
         "top_candidates": top,
         "draft_rules_path": str(draft_path),
         "candidates_report_path": str(

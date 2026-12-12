@@ -13,6 +13,11 @@
   "dynaudnorm": false,
   "postprocess_rules_path": "",
   "candidate_target_words": [],
+  "candidate_auto_merge": false,
+  "llm_api_base": "",
+  "llm_api_key": "",
+  "llm_model": "",
+  "llm_timeout": 45.0,
   "force": false,
   "max_retries": 1
 }

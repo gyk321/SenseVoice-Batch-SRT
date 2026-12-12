@@ -52,8 +52,8 @@ Get-FileHash .\SenseVoice-Batch-SRT.exe -Algorithm SHA256
 - **有效字幕跳过**：默认不重复处理已有合法 SRT，也不加载模型。
 - **原子落盘**：只写 `.srt.tmp`，完成后执行 `flush + fsync + close + os.replace`。
 - **错误隔离**：单个文件失败不会中断批次，错误记录到 EXE 同目录的 `batch_errors.log`。
-- **手动错词挖掘**：GUI 可扫描历史 SRT，生成候选报告、规则草稿和 dry-run 对照，
-  不修改原始 SRT 或正式规则。
+- **手动错词挖掘**：GUI 可扫描当前或历史 SRT，生成分级候选报告、规则草稿和
+  dry-run 对照，不会修改原始 SRT；正式规则只在审核后合入并自动备份。
 - **纯净 SRT**：UTF-8 无 BOM、同名输出、序号连续，自动清除元信息标签和空字幕块。
 - **可配置模型**：支持外部 SenseVoice INT8/FP32 `model.onnx`。
 
@@ -172,7 +172,12 @@ $env:PYTHONPATH = "$PWD\src"
   "language": "zh",
   "dynaudnorm": false,
   "postprocess_rules_path": "",
-  "candidate_target_words": []
+  "candidate_target_words": [],
+  "candidate_auto_merge": false,
+  "llm_api_base": "",
+  "llm_api_key": "",
+  "llm_model": "",
+  "llm_timeout": 45.0
 }
 ```
 
@@ -192,7 +197,17 @@ $env:PYTHONPATH = "$PWD\src"
 
 GUI 中的“挖掘本次候选”按钮会直接扫描当前批次 SRT；需要其他语料时，
 使用“扫描历史目录”手动选择目录。产物输出到 EXE 同目录的
-`tmp/rule-mining/<时间戳>/`。
+`tmp/rule-mining/<时间戳>/`，包括审核日志和 dry-run 对照。扫描结束会自动打开审核
+窗口：Tier A 默认勾选，Tier B 不勾选；可合并选中规则、将未选中项写入
+`ignored_candidates.json`，或撤销最近一次合入。没有配置
+`postprocess_rules_path` 时严格只读，不会写入规则或忽略名单。
+
+填写 OpenAI 兼容 Chat Completions 接口和模型后，Tier B 会先经过每批 15–25 条的
+LLM 微批量裁判，再由本地代码禁止单字替换、宽泛通配符和非法后顾断言，校验正则并
+统计历史命中数；通过项自动合入，驳回项自动写入忽略名单。默认超时为 45 秒，可在
+GUI 调整。接口配置留空时完全离线运行，API Key 只用于请求头，不写入示例配置或审计
+报告。合入前会在同目录创建
+`postprocess_rules.json.bak.<时间戳>`，可从结果窗口一键回滚。
 
 ## 构建独立 EXE
 

@@ -46,6 +46,7 @@ a = Analysis(
         "sensevoice_batch.batch_processor",
         "sensevoice_batch.candidate_mining",
         "sensevoice_batch.exclusive_worker",
+        "sensevoice_batch.llm_rule_judge",
         "sensevoice_batch.postprocess",
         "sensevoice_batch.resources",
         "sensevoice_batch.sensevoice_backend",

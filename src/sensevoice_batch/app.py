@@ -28,6 +28,12 @@ from .batch_processor import (
 )
 from .resources import find_ffmpeg, probe_media_duration, resource_root
 from .candidate_mining import mine_srt_files, mine_srt_history
+from .llm_rule_judge import judge_candidates
+from .postprocess import (
+    add_ignored_candidates,
+    merge_postprocess_rules,
+    rollback_last_merge,
+)
 
 
 APP_TITLE = "SenseVoice 纯 CPU 批量字幕工具"
@@ -53,6 +59,171 @@ class QueueRow:
     status: str = "等待中"
     status_text: str = "等待中"
     duration: str = "读取中..."
+
+
+class CandidateReviewDialog(wx.Dialog):
+    def __init__(
+        self,
+        parent: wx.Window,
+        candidates: list[dict],
+        rules_path: Path | None,
+    ) -> None:
+        super().__init__(
+            parent,
+            title="审核错词候选",
+            size=(1050, 650),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.candidates = candidates
+        self.rules_path = rules_path
+        self.action: str | None = None
+        self.selected_ids: set[str] = set()
+        self.unselected_ids: set[str] = set()
+
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        panel.SetSizer(root)
+        info = (
+            "勾选要合入的规则。Tier A 默认勾选，Tier B 默认不勾选。"
+            if rules_path is not None
+            else "未配置正式规则文件：本次仅只读审核，不能合并或写入忽略名单。"
+        )
+        root.Add(
+            wx.StaticText(panel, label=info),
+            0,
+            wx.EXPAND | wx.ALL,
+            12,
+        )
+        self.list_box = wx.CheckListBox(panel)
+        for candidate in candidates:
+            rule = candidate.get("rule")
+            example = ""
+            if rule:
+                example = (
+                    f"{candidate.get('before', '')} => "
+                    f"{candidate.get('after', '')}"
+                )
+            self.list_box.Append(
+                (
+                    f"{candidate.get('candidate', candidate.get('wrong', ''))} -> "
+                    f"{candidate.get('suggested_target', candidate.get('suggested', ''))} | "
+                    f"Tier {candidate['tier']} | "
+                    f"词典 {'是' if candidate.get('in_dictionary') else '否'} | "
+                    f"命中 {candidate.get('matches', 0)} | "
+                    f"{example or '仅报告，无可执行规则'}"
+                )
+            )
+        for index, candidate in enumerate(candidates):
+            self.list_box.Check(
+                index,
+                bool(
+                    rules_path is not None
+                    and candidate.get("approved")
+                    and candidate.get("rule")
+                ),
+            )
+        root.Add(self.list_box, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        self.merge_button = wx.Button(panel, label="合并选中规则")
+        self.ignore_button = wx.Button(
+            panel,
+            label="将未选中项加入忽略名单",
+        )
+        self.rollback_button = wx.Button(panel, label="撤销上次合入")
+        close_button = wx.Button(panel, wx.ID_CANCEL, "关闭")
+        for button in (
+            self.merge_button,
+            self.ignore_button,
+            self.rollback_button,
+        ):
+            buttons.Add(button, 0, wx.RIGHT, 8)
+        buttons.AddStretchSpacer()
+        buttons.Add(close_button)
+        root.Add(buttons, 0, wx.EXPAND | wx.ALL, 12)
+        if rules_path is None:
+            self.merge_button.Disable()
+            self.ignore_button.Disable()
+            self.rollback_button.Disable()
+
+        self.merge_button.Bind(wx.EVT_BUTTON, self._on_merge)
+        self.ignore_button.Bind(wx.EVT_BUTTON, self._on_ignore)
+        self.rollback_button.Bind(
+            wx.EVT_BUTTON,
+            self._on_rollback,
+        )
+        self.CentreOnParent()
+
+    def _collect(self) -> None:
+        self.selected_ids = {
+            self.candidates[index]["id"]
+            for index in range(len(self.candidates))
+            if self.list_box.IsChecked(index)
+        }
+        self.unselected_ids = {
+            self.candidates[index]["id"]
+            for index in range(len(self.candidates))
+            if not self.list_box.IsChecked(index)
+        }
+
+    def _on_merge(self, _event) -> None:
+        self._collect()
+        self.action = "merge"
+        self.EndModal(wx.ID_OK)
+
+    def _on_ignore(self, _event) -> None:
+        self._collect()
+        self.action = "ignore"
+        self.EndModal(wx.ID_OK)
+
+    def _on_rollback(self, _event) -> None:
+        self.action = "rollback"
+        self.EndModal(wx.ID_OK)
+
+
+class MergeSummaryDialog(wx.Dialog):
+    """Small result dialog with a one-click rollback action."""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        summary: str,
+        can_rollback: bool,
+    ) -> None:
+        super().__init__(
+            parent,
+            title="候选规则合入结果",
+            style=wx.DEFAULT_DIALOG_STYLE,
+        )
+        self.rollback_requested = False
+        panel = wx.Panel(self)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(
+            wx.StaticText(panel, label=summary),
+            1,
+            wx.EXPAND | wx.ALL,
+            16,
+        )
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        if can_rollback:
+            rollback = wx.Button(panel, label="撤销上次合入")
+            rollback.Bind(wx.EVT_BUTTON, self._on_rollback)
+            buttons.Add(rollback, 0, wx.RIGHT, 8)
+        close = wx.Button(panel, wx.ID_OK, "关闭")
+        close.Bind(wx.EVT_BUTTON, self._on_close)
+        buttons.AddStretchSpacer()
+        buttons.Add(close)
+        root.Add(buttons, 0, wx.EXPAND | wx.ALL, 12)
+        panel.SetSizerAndFit(root)
+        self.Fit()
+        self.CentreOnParent()
+
+    def _on_rollback(self, _event) -> None:
+        self.rollback_requested = True
+        self.EndModal(wx.ID_OK)
+
+    def _on_close(self, _event) -> None:
+        self.EndModal(wx.ID_OK)
 
 
 class BatchFrame(wx.Frame):
@@ -341,6 +512,106 @@ class BatchFrame(wx.Frame):
             10,
         )
 
+        llm_row = wx.BoxSizer(wx.HORIZONTAL)
+        llm_label = wx.StaticText(settings_panel, label="LLM 自动裁判")
+        llm_label.SetFont(self._font(9, True))
+        llm_row.Add(
+            llm_label,
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            12,
+        )
+        self.llm_api_base_picker = wx.TextCtrl(
+            settings_panel,
+            value=self.config.llm_api_base,
+        )
+        self.llm_model_picker = wx.TextCtrl(
+            settings_panel,
+            value=self.config.llm_model,
+            size=(160, -1),
+        )
+        self.llm_api_key_picker = wx.TextCtrl(
+            settings_panel,
+            value=self.config.llm_api_key,
+            size=(180, -1),
+            style=wx.TE_PASSWORD,
+        )
+        self.llm_timeout_spin = wx.SpinCtrlDouble(
+            settings_panel,
+            min=5.0,
+            max=300.0,
+            initial=self.config.llm_timeout,
+            inc=5.0,
+            size=(70, -1),
+        )
+        self.llm_timeout_spin.SetDigits(0)
+        self.candidate_auto_merge_check = wx.CheckBox(
+            settings_panel,
+            label="全自动合入",
+        )
+        self.candidate_auto_merge_check.SetValue(
+            self.config.candidate_auto_merge
+        )
+        llm_row.Add(
+            wx.StaticText(settings_panel, label="Base"),
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            4,
+        )
+        llm_row.Add(
+            self.llm_api_base_picker,
+            1,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            8,
+        )
+        llm_row.Add(
+            wx.StaticText(settings_panel, label="模型"),
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            4,
+        )
+        llm_row.Add(
+            self.llm_model_picker,
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            8,
+        )
+        llm_row.Add(
+            wx.StaticText(settings_panel, label="Key"),
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            4,
+        )
+        llm_row.Add(
+            self.llm_api_key_picker,
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            10,
+        )
+        llm_row.Add(
+            wx.StaticText(settings_panel, label="超时"),
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            4,
+        )
+        llm_row.Add(
+            self.llm_timeout_spin,
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            10,
+        )
+        llm_row.Add(
+            self.candidate_auto_merge_check,
+            0,
+            wx.ALIGN_CENTER_VERTICAL,
+        )
+        settings_box.Add(
+            llm_row,
+            0,
+            wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM,
+            10,
+        )
+
         error_row = wx.BoxSizer(wx.HORIZONTAL)
         error_label = wx.StaticText(settings_panel, label="错误日志")
         error_label.SetFont(self._font(9, True))
@@ -463,6 +734,11 @@ class BatchFrame(wx.Frame):
             self.retry_count,
             self.postprocess_picker,
             self.postprocess_browse_button,
+            self.llm_api_base_picker,
+            self.llm_model_picker,
+            self.llm_api_key_picker,
+            self.llm_timeout_spin,
+            self.candidate_auto_merge_check,
             self.error_log_picker,
             self.error_log_browse_button,
             self.mine_button,
@@ -695,6 +971,14 @@ class BatchFrame(wx.Frame):
             else Path(model_value)
         )
         rules_value = self.postprocess_picker.GetValue().strip()
+        postprocess_rules_path: Path | None = None
+        if rules_value:
+            postprocess_rules_path = Path(rules_value).expanduser()
+            if not postprocess_rules_path.is_absolute():
+                postprocess_rules_path = (
+                    application_dir(self.root_dir)
+                    / postprocess_rules_path
+                ).resolve()
         config = BatchConfig(
             model_path=model_path,
             tokens_path=self.config.tokens_path,
@@ -712,9 +996,15 @@ class BatchFrame(wx.Frame):
             pcm_block_seconds=self.config.pcm_block_seconds,
             language=language,
             dynaudnorm=self.config.dynaudnorm,
-            postprocess_rules_path=(
-                Path(rules_value) if rules_value else None
+            postprocess_rules_path=postprocess_rules_path,
+            candidate_target_words=self.config.candidate_target_words,
+            candidate_auto_merge=(
+                self.candidate_auto_merge_check.GetValue()
             ),
+            llm_api_base=self.llm_api_base_picker.GetValue().strip(),
+            llm_api_key=self.llm_api_key_picker.GetValue().strip(),
+            llm_model=self.llm_model_picker.GetValue().strip(),
+            llm_timeout=self.llm_timeout_spin.GetValue(),
             force=self.force_check.GetValue(),
             max_retries=self.retry_count.GetValue(),
         )
@@ -903,15 +1193,26 @@ class BatchFrame(wx.Frame):
         rules_value = self.postprocess_picker.GetValue().strip()
         rules_path = Path(rules_value).expanduser() if rules_value else None
         if rules_path is not None and not rules_path.is_absolute():
-            rules_path = (Path.cwd() / rules_path).resolve()
-        if rules_path is not None and not rules_path.is_file():
+            rules_path = (
+                application_dir(self.root_dir) / rules_path
+            ).resolve()
+        if (
+            rules_path is not None
+            and rules_path.exists()
+            and not rules_path.is_file()
+        ):
             wx.MessageBox(
-                f"已有规则文件不存在：\n{rules_path}",
+                f"规则路径不是文件：\n{rules_path}",
                 APP_TITLE,
                 wx.ICON_ERROR,
             )
             return
 
+        llm_api_base = self.llm_api_base_picker.GetValue().strip()
+        llm_api_key = self.llm_api_key_picker.GetValue().strip()
+        llm_model = self.llm_model_picker.GetValue().strip()
+        llm_timeout = self.llm_timeout_spin.GetValue()
+        auto_merge = self.candidate_auto_merge_check.GetValue()
         output_dir = (
             application_dir(self.root_dir)
             / "tmp"
@@ -932,12 +1233,13 @@ class BatchFrame(wx.Frame):
         )
 
         def run_mining() -> None:
+            mined_result = None
             try:
                 progress = lambda message: self.events.put(
                     ("mining_log", message)
                 )
                 if srt_files is not None:
-                    result = mine_srt_files(
+                    mined_result = mine_srt_files(
                         srt_files=srt_files,
                         rules_path=rules_path,
                         target_words=targets,
@@ -947,16 +1249,81 @@ class BatchFrame(wx.Frame):
                     )
                 else:
                     assert srt_dir is not None
-                    result = mine_srt_history(
+                    mined_result = mine_srt_history(
                         srt_dir=srt_dir,
                         rules_path=rules_path,
                         target_words=targets,
                         output_dir=output_dir,
                         progress=progress,
                     )
+                result = mined_result
+                assert result is not None
+                result["auto_merge_requested"] = auto_merge
+                result["llm_enabled"] = bool(
+                    llm_api_base and llm_model
+                )
+                if result["llm_enabled"]:
+                    progress("LLM 正在审校 Tier B 候选...")
+                    judged = judge_candidates(
+                        candidates=result["review_candidates"],
+                        corpus_texts=result["corpus_texts"],
+                        api_base=llm_api_base,
+                        api_key=llm_api_key,
+                        model=llm_model,
+                        timeout=llm_timeout,
+                        known_targets=result.get("target_words", []),
+                    )
+                    approved = {
+                        item["id"]: item
+                        for item in judged["approved"]
+                    }
+                    rejected = {
+                        item["id"]: item
+                        for item in judged["rejected"]
+                    }
+                    review = []
+                    for candidate in result["review_candidates"]:
+                        replacement = approved.get(candidate["id"])
+                        if replacement is not None:
+                            review.append(
+                                {
+                                    **replacement,
+                                    "approved": True,
+                                }
+                            )
+                        elif candidate["id"] not in rejected:
+                            review.append(candidate)
+                    result["review_candidates"] = review
+                    result["llm_rejected_candidates"] = list(
+                        rejected.values()
+                    )
+                    rejection_path = output_dir / "llm_judge.json"
+                    rejection_path.write_text(
+                        json.dumps(
+                            judged,
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    result["llm_judge_path"] = str(rejection_path)
+                    if rules_path is not None and rejected:
+                        ignored_result = add_ignored_candidates(
+                            rules_path,
+                            rejected.values(),
+                        )
+                        result["llm_ignored_added"] = ignored_result["added"]
+                else:
+                    result["llm_rejected_candidates"] = []
+                    result["llm_ignored_added"] = 0
                 self.events.put(("mining_done", result, None))
             except Exception as exc:
-                self.events.put(("mining_done", None, str(exc)))
+                if mined_result is not None:
+                    mined_result["llm_error"] = str(exc)
+                    mined_result["auto_merge_requested"] = False
+                    self.events.put(("mining_done", mined_result, None))
+                else:
+                    self.events.put(("mining_done", None, str(exc)))
 
         threading.Thread(
             target=run_mining,
@@ -982,13 +1349,251 @@ class BatchFrame(wx.Frame):
         summary = (
             "候选错词挖掘完成："
             f"{result['srt_files']} 个 SRT，"
-            f"{result['cue_count']} 条字幕，"
-            f"{result['draft_rule_count']} 条高置信草稿规则。\n\n"
-            f"输出目录：\n{result['output_dir']}"
+            f"{result['cue_count']} 条字幕；"
+            f"Tier A {result.get('tier_a_count', 0)} 条，"
+            f"Tier B {result.get('tier_b_count', 0)} 条。\n"
+            f"输出目录：{result['output_dir']}"
         )
-        self.status_label.SetLabel(summary.splitlines()[0])
+        self.status_label.SetLabel("候选挖掘完成，等待规则审核")
         self._append_log(summary)
-        wx.MessageBox(summary, APP_TITLE, wx.ICON_INFORMATION)
+        if result.get("ignored_filtered_count"):
+            self._append_log(
+                "已按 ignored_candidates.json 跳过 "
+                f"{result['ignored_filtered_count']} 条历史候选。"
+            )
+        if result.get("llm_error"):
+            self._append_log(
+                f"LLM 自动裁判失败，已退回人工审核：{result['llm_error']}"
+            )
+
+        rules_path = (
+            Path(result["rules_path"])
+            if result.get("rules_path")
+            else None
+        )
+        auto_merge = bool(
+            rules_path is not None
+            and not result.get("llm_error")
+            and (
+                result.get("llm_enabled")
+                or result.get("auto_merge_requested")
+            )
+        )
+        if auto_merge:
+            self._auto_merge_candidates(result, rules_path)
+            return
+        self._show_candidate_review(result, rules_path)
+
+    def _show_candidate_review(
+        self,
+        result: dict,
+        rules_path: Path | None,
+    ) -> None:
+        candidates = list(result.get("review_candidates") or [])
+        dialog = CandidateReviewDialog(self, candidates, rules_path)
+        try:
+            modal_result = dialog.ShowModal()
+            action = dialog.action
+            selected_ids = set(dialog.selected_ids)
+            unselected_ids = set(dialog.unselected_ids)
+        finally:
+            dialog.Destroy()
+        if modal_result != wx.ID_OK or action is None:
+            return
+        if rules_path is None:
+            wx.MessageBox(
+                "本次未配置正式规则文件，保持完全只读。",
+                APP_TITLE,
+                wx.ICON_INFORMATION,
+            )
+            return
+        try:
+            if action == "merge":
+                rules = [
+                    candidate["rule"]
+                    for candidate in candidates
+                    if candidate["id"] in selected_ids
+                    and candidate.get("rule") is not None
+                ]
+                if not rules:
+                    wx.MessageBox(
+                        "选中项中没有可执行规则。",
+                        APP_TITLE,
+                        wx.ICON_INFORMATION,
+                    )
+                    return
+                merge_result = merge_postprocess_rules(rules_path, rules)
+                self._write_merge_audit(
+                    result,
+                    {"action": action, "result": merge_result},
+                )
+                self._show_merge_summary(
+                    (
+                        f"已合并 {merge_result['added']} 条新规则，"
+                        f"当前共 {merge_result['total']} 条。\n\n"
+                        f"备份：\n{merge_result['backup'] or '原文件不存在，本次新建'}"
+                    ),
+                    can_rollback=True,
+                    rules_path=rules_path,
+                )
+            elif action == "ignore":
+                ignored = [
+                    candidate
+                    for candidate in candidates
+                    if candidate["id"] in unselected_ids
+                ]
+                ignore_result = add_ignored_candidates(
+                    rules_path,
+                    ignored,
+                )
+                self._write_merge_audit(
+                    result,
+                    {"action": action, "result": ignore_result},
+                )
+                wx.MessageBox(
+                    "已加入忽略名单："
+                    f"{ignore_result['added']} 条；"
+                    f"当前共 {ignore_result['total']} 条。\n\n"
+                    f"{ignore_result['path']}",
+                    APP_TITLE,
+                    wx.ICON_INFORMATION,
+                )
+            elif action == "rollback":
+                rollback_result = rollback_last_merge(rules_path)
+                self._write_merge_audit(
+                    result,
+                    {"action": action, "result": rollback_result},
+                )
+                wx.MessageBox(
+                    "已恢复最近一次备份：\n"
+                    f"{rollback_result['restored_from']}",
+                    APP_TITLE,
+                    wx.ICON_INFORMATION,
+                )
+        except Exception as exc:
+            self._write_merge_audit(
+                result,
+                {"action": action, "error": str(exc)},
+            )
+            wx.MessageBox(
+                f"规则操作失败：\n{exc}",
+                APP_TITLE,
+                wx.ICON_ERROR,
+            )
+
+    def _auto_merge_candidates(
+        self,
+        result: dict,
+        rules_path: Path,
+    ) -> None:
+        candidates = list(result.get("review_candidates") or [])
+        rules = [
+            candidate["rule"]
+            for candidate in candidates
+            if candidate.get("approved")
+            and candidate.get("rule") is not None
+        ]
+        rejected_count = len(
+            result.get("llm_rejected_candidates") or []
+        )
+        ignored_count = int(result.get("llm_ignored_added") or 0)
+        if not rules:
+            self._write_merge_audit(
+                result,
+                {
+                    "action": "auto_merge",
+                    "added": 0,
+                    "rejected_ignored": ignored_count,
+                },
+            )
+            self._show_merge_summary(
+                (
+                    "本次没有可安全自动合入的规则。\n"
+                    f"LLM 驳回/本地校验拦截 {rejected_count} 条，"
+                    f"新写入忽略名单 {ignored_count} 条。"
+                ),
+                can_rollback=False,
+                rules_path=rules_path,
+            )
+            return
+        try:
+            merge_result = merge_postprocess_rules(rules_path, rules)
+        except Exception as exc:
+            self._write_merge_audit(
+                result,
+                {"action": "auto_merge", "error": str(exc)},
+            )
+            wx.MessageBox(
+                f"自动合入失败，正式规则未改动：\n{exc}",
+                APP_TITLE,
+                wx.ICON_ERROR,
+            )
+            return
+        self._write_merge_audit(
+            result,
+            {
+                "action": "auto_merge",
+                "result": merge_result,
+                "rejected_ignored": ignored_count,
+            },
+        )
+        self._show_merge_summary(
+            (
+                f"自动合入完成：新增 {merge_result['added']} 条，"
+                f"当前共 {merge_result['total']} 条。\n"
+                f"LLM 驳回/本地校验拦截 {rejected_count} 条，"
+                f"新写入忽略名单 {ignored_count} 条。\n\n"
+                f"备份：{merge_result['backup'] or '原文件不存在，本次新建'}"
+            ),
+            can_rollback=True,
+            rules_path=rules_path,
+        )
+
+    def _show_merge_summary(
+        self,
+        summary: str,
+        can_rollback: bool,
+        rules_path: Path,
+    ) -> None:
+        dialog = MergeSummaryDialog(self, summary, can_rollback)
+        try:
+            dialog.ShowModal()
+            rollback_requested = dialog.rollback_requested
+        finally:
+            dialog.Destroy()
+        if rollback_requested:
+            try:
+                rollback_result = rollback_last_merge(rules_path)
+            except Exception as exc:
+                wx.MessageBox(
+                    f"撤销失败：\n{exc}",
+                    APP_TITLE,
+                    wx.ICON_ERROR,
+                )
+                return
+            wx.MessageBox(
+                "已撤销上次合入：\n"
+                f"{rollback_result['restored_from']}",
+                APP_TITLE,
+                wx.ICON_INFORMATION,
+            )
+
+    @staticmethod
+    def _write_merge_audit(
+        result: dict,
+        payload: dict,
+    ) -> None:
+        output_dir = Path(result["output_dir"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        audit_path = output_dir / "merge_audit.jsonl"
+        record = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            **payload,
+        }
+        with audit_path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(record, ensure_ascii=False) + "\n"
+            )
 
     def _handle_status(self, row_id: int, state: str, detail: str) -> None:
         index = self.row_index.get(row_id)
@@ -1313,8 +1918,6 @@ def run_headless(argv: list[str]) -> int:
 def main() -> int:
     if "--headless" in sys.argv[1:]:
         return run_headless(sys.argv[1:])
-
-    root = resource_root()
 
     app = wx.App(False)
     frame = BatchFrame()
