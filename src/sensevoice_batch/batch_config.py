@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ class BatchConfig:
     language: str = DEFAULT_LANGUAGE
     dynaudnorm: bool = DEFAULT_DYNAUDNORM
     postprocess_rules_path: Path | None = None
+    candidate_target_words: list[str] = field(default_factory=list)
     force: bool = False
     max_retries: int = 1
 
@@ -120,6 +122,19 @@ class BatchConfig:
             self.postprocess_rules_path = (
                 self.postprocess_rules_path.resolve()
             )
+        raw_target_words = self.candidate_target_words
+        if isinstance(raw_target_words, str):
+            raw_target_words = re.split(
+                r"[,，]",
+                raw_target_words,
+            )
+        self.candidate_target_words = list(
+            dict.fromkeys(
+                word.strip()
+                for word in raw_target_words
+                if isinstance(word, str) and word.strip()
+            )
+        )
         return self
 
     def to_dict(self) -> dict[str, Any]:

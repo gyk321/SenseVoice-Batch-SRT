@@ -50,6 +50,9 @@ E018C3A9568B09A0871E863C92B31088EA632308775E68C7D4FB8B1769DE541F
 - Valid existing SRT files are skipped unless force mode is enabled.
 - Atomic SRT writes with stale temporary-file cleanup.
 - Per-file failure isolation and `batch_errors.log`.
+- Manual candidate mining through separate current-batch and history-directory
+  GUI buttons. It writes review artifacts only and never changes source SRT
+  files or the active rule file.
 - RTF, elapsed time, cue count, and batch summary logging.
 - Configurable model path, token path, VAD model, threshold, and segment limit.
 - Configurable `dynaudnorm`, language mode, hard speech limit, and ordered
@@ -203,13 +206,6 @@ uv run --with psutil python .\scripts\verify_interrupt_resume.py `
   --source .\sample.mp3
 
 python .\scripts\validate_srt_outputs.py .\sample.srt
-```
-
-Unit tests:
-
-```powershell
-$env:PYTHONPATH = "$PWD\src"
-uv run --with sherpa-onnx --with numpy python -m unittest discover -s tests -v
 ```
 
 ## Runtime Files

@@ -52,6 +52,8 @@ Get-FileHash .\SenseVoice-Batch-SRT.exe -Algorithm SHA256
 - **有效字幕跳过**：默认不重复处理已有合法 SRT，也不加载模型。
 - **原子落盘**：只写 `.srt.tmp`，完成后执行 `flush + fsync + close + os.replace`。
 - **错误隔离**：单个文件失败不会中断批次，错误记录到 EXE 同目录的 `batch_errors.log`。
+- **手动错词挖掘**：GUI 可扫描历史 SRT，生成候选报告、规则草稿和 dry-run 对照，
+  不修改原始 SRT 或正式规则。
 - **纯净 SRT**：UTF-8 无 BOM、同名输出、序号连续，自动清除元信息标签和空字幕块。
 - **可配置模型**：支持外部 SenseVoice INT8/FP32 `model.onnx`。
 
@@ -169,7 +171,8 @@ $env:PYTHONPATH = "$PWD\src"
   "hard_max_speech_duration": 15.0,
   "language": "zh",
   "dynaudnorm": false,
-  "postprocess_rules_path": ""
+  "postprocess_rules_path": "",
+  "candidate_target_words": []
 }
 ```
 
@@ -186,6 +189,10 @@ $env:PYTHONPATH = "$PWD\src"
   ]
 }
 ```
+
+GUI 中的“挖掘本次候选”按钮会直接扫描当前批次 SRT；需要其他语料时，
+使用“扫描历史目录”手动选择目录。产物输出到 EXE 同目录的
+`tmp/rule-mining/<时间戳>/`。
 
 ## 构建独立 EXE
 
@@ -236,13 +243,6 @@ uv run --with psutil python .\scripts\verify_interrupt_resume.py `
   --source .\sample.mp3
 
 python .\scripts\validate_srt_outputs.py .\sample.srt
-```
-
-单元测试：
-
-```powershell
-$env:PYTHONPATH = "$PWD\src"
-uv run --with sherpa-onnx --with numpy python -m unittest discover -s tests -v
 ```
 
 ## 运行文件

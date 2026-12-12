@@ -29,6 +29,7 @@ datas = [
     ),
 ]
 datas += collect_data_files("sherpa_onnx")
+datas += collect_data_files("pypinyin")
 binaries = collect_dynamic_libs("sherpa_onnx")
 
 a = Analysis(
@@ -43,6 +44,7 @@ a = Analysis(
         "sensevoice_batch.app",
         "sensevoice_batch.batch_config",
         "sensevoice_batch.batch_processor",
+        "sensevoice_batch.candidate_mining",
         "sensevoice_batch.exclusive_worker",
         "sensevoice_batch.postprocess",
         "sensevoice_batch.resources",
@@ -54,6 +56,7 @@ a = Analysis(
         "multiprocessing",
         "multiprocessing.spawn",
         "numpy",
+        "pypinyin",
         "sherpa_onnx",
         "wx",
     ],

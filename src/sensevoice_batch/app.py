@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ import wx
 
 from .batch_config import (
     BatchConfig,
+    application_dir,
     load_batch_config,
 )
 from .batch_processor import (
@@ -25,6 +27,7 @@ from .batch_processor import (
     ExclusiveBatchProcessor,
 )
 from .resources import find_ffmpeg, probe_media_duration, resource_root
+from .candidate_mining import mine_srt_files, mine_srt_history
 
 
 APP_TITLE = "SenseVoice 纯 CPU 批量字幕工具"
@@ -76,6 +79,7 @@ class BatchFrame(wx.Frame):
         self.row_index: dict[int, int] = {}
         self.results: dict[int, BatchItemResult] = {}
         self.running = False
+        self.mining = False
         self.running_total = 0
         self.processor: ExclusiveBatchProcessor | None = None
         self.cancel_event = threading.Event()
@@ -363,8 +367,17 @@ class BatchFrame(wx.Frame):
         self.stop_button = wx.Button(panel, label="停止队列")
         self.stop_button.SetMinSize((110, 36))
         self.stop_button.Disable()
+        self.mine_button = wx.Button(panel, label="挖掘本次候选")
+        self.mine_button.SetMinSize((140, 36))
+        self.history_mine_button = wx.Button(
+            panel,
+            label="扫描历史目录",
+        )
+        self.history_mine_button.SetMinSize((140, 36))
         action_row.Add(self.start_button, 0, wx.RIGHT, 8)
-        action_row.Add(self.stop_button, 0)
+        action_row.Add(self.stop_button, 0, wx.RIGHT, 8)
+        action_row.Add(self.mine_button, 0, wx.RIGHT, 8)
+        action_row.Add(self.history_mine_button, 0)
         action_row.AddStretchSpacer()
         self.progress_text = wx.StaticText(panel, label="0 / 0")
         self.progress_text.SetForegroundColour(wx.Colour("#607080"))
@@ -423,6 +436,14 @@ class BatchFrame(wx.Frame):
         self.error_log_browse_button.Bind(wx.EVT_BUTTON, self._browse_error_log)
         self.start_button.Bind(wx.EVT_BUTTON, self._start_batch)
         self.stop_button.Bind(wx.EVT_BUTTON, self._stop_batch)
+        self.mine_button.Bind(
+            wx.EVT_BUTTON,
+            self._mine_current_candidates,
+        )
+        self.history_mine_button.Bind(
+            wx.EVT_BUTTON,
+            self._mine_history_candidates,
+        )
 
     def _editable_widgets(self) -> list[wx.Window]:
         return [
@@ -444,6 +465,8 @@ class BatchFrame(wx.Frame):
             self.postprocess_browse_button,
             self.error_log_picker,
             self.error_log_browse_button,
+            self.mine_button,
+            self.history_mine_button,
         ]
 
     def _set_running(self, running: bool) -> None:
@@ -454,6 +477,8 @@ class BatchFrame(wx.Frame):
         self.add_folder_button.Enable(True)
         self.start_button.Enable(not running)
         self.stop_button.Enable(running)
+        self.mine_button.Enable(not running and not self.mining)
+        self.history_mine_button.Enable(not running and not self.mining)
 
     def _add_files(self, _event=None) -> None:
         dialog = wx.FileDialog(
@@ -700,7 +725,7 @@ class BatchFrame(wx.Frame):
         _event=None,
         rows_to_run: list[QueueRow] | None = None,
     ) -> None:
-        if self.running:
+        if self.running or self.mining:
             return
         if not self.rows:
             wx.MessageBox("请先添加音视频文件。", APP_TITLE, wx.ICON_WARNING)
@@ -792,6 +817,178 @@ class BatchFrame(wx.Frame):
         self.stop_button.Disable()
         self.status_label.SetLabel("正在停止并清理 FFmpeg")
         self._append_log("\n已请求停止，正在终止当前流式处理。")
+
+    def _mine_current_candidates(self, _event=None) -> None:
+        if self.running or self.mining:
+            return
+        srt_files = sorted(
+            {
+                item.srt.resolve()
+                for item in self.results.values()
+                if item.srt is not None and item.srt.is_file()
+            }
+        )
+        if not srt_files:
+            wx.MessageBox(
+                "当前没有已完成的 SRT。请先转录，或使用“扫描历史目录”。",
+                APP_TITLE,
+                wx.ICON_INFORMATION,
+            )
+            return
+        self._start_candidate_mining(
+            srt_files=srt_files,
+            srt_dir=None,
+            source_label="本次批量结果",
+            output_suffix="current",
+        )
+
+    def _mine_history_candidates(self, _event=None) -> None:
+        if self.running or self.mining:
+            return
+        default_dir = str(self.root_dir)
+        completed = [
+            item.srt
+            for item in self.results.values()
+            if item.srt is not None and item.srt.is_file()
+        ]
+        if completed:
+            default_dir = str(completed[-1].parent)
+        dialog = wx.DirDialog(
+            self,
+            message="选择历史 SRT 目录（支持递归扫描）",
+            defaultPath=default_dir,
+            style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
+        )
+        if dialog.ShowModal() != wx.ID_OK:
+            dialog.Destroy()
+            return
+        srt_dir = Path(dialog.GetPath()).resolve()
+        dialog.Destroy()
+        self._start_candidate_mining(
+            srt_files=None,
+            srt_dir=srt_dir,
+            source_label=str(srt_dir),
+            output_suffix="history",
+        )
+
+    def _start_candidate_mining(
+        self,
+        srt_files: list[Path] | None,
+        srt_dir: Path | None,
+        source_label: str,
+        output_suffix: str,
+    ) -> None:
+        words_dialog = wx.TextEntryDialog(
+            self,
+            "输入目标词，逗号分隔；可留空仅做无监督挖掘",
+            "候选错词目标词",
+            ",".join(self.config.candidate_target_words),
+        )
+        if words_dialog.ShowModal() != wx.ID_OK:
+            words_dialog.Destroy()
+            return
+        targets = list(
+            dict.fromkeys(
+                word.strip()
+                for word in re.split(
+                    r"[,，]",
+                    words_dialog.GetValue(),
+                )
+                if word.strip()
+            )
+        )
+        words_dialog.Destroy()
+        self.config.candidate_target_words = targets
+
+        rules_value = self.postprocess_picker.GetValue().strip()
+        rules_path = Path(rules_value).expanduser() if rules_value else None
+        if rules_path is not None and not rules_path.is_absolute():
+            rules_path = (Path.cwd() / rules_path).resolve()
+        if rules_path is not None and not rules_path.is_file():
+            wx.MessageBox(
+                f"已有规则文件不存在：\n{rules_path}",
+                APP_TITLE,
+                wx.ICON_ERROR,
+            )
+            return
+
+        output_dir = (
+            application_dir(self.root_dir)
+            / "tmp"
+            / "rule-mining"
+            / (
+                time.strftime("%Y%m%d_%H%M%S")
+                + f"_{output_suffix}"
+            )
+        )
+        self.mining = True
+        self.mine_button.Disable()
+        self.history_mine_button.Disable()
+        self.start_button.Disable()
+        self.status_label.SetLabel("正在扫描 SRT，不会修改原始文件")
+        self._append_log(
+            f"\n开始挖掘错词候选：{source_label}\n"
+            f"输出目录：{output_dir}"
+        )
+
+        def run_mining() -> None:
+            try:
+                progress = lambda message: self.events.put(
+                    ("mining_log", message)
+                )
+                if srt_files is not None:
+                    result = mine_srt_files(
+                        srt_files=srt_files,
+                        rules_path=rules_path,
+                        target_words=targets,
+                        output_dir=output_dir,
+                        source_label=source_label,
+                        progress=progress,
+                    )
+                else:
+                    assert srt_dir is not None
+                    result = mine_srt_history(
+                        srt_dir=srt_dir,
+                        rules_path=rules_path,
+                        target_words=targets,
+                        output_dir=output_dir,
+                        progress=progress,
+                    )
+                self.events.put(("mining_done", result, None))
+            except Exception as exc:
+                self.events.put(("mining_done", None, str(exc)))
+
+        threading.Thread(
+            target=run_mining,
+            name="candidate-mining-worker",
+            daemon=True,
+        ).start()
+
+    def _handle_mining_done(
+        self,
+        result: dict | None,
+        error: str | None,
+    ) -> None:
+        self.mining = False
+        self.mine_button.Enable(not self.running)
+        self.history_mine_button.Enable(not self.running)
+        self.start_button.Enable(not self.running)
+        if error:
+            self.status_label.SetLabel("候选错词挖掘失败")
+            self._append_log(f"候选错词挖掘失败：{error}")
+            wx.MessageBox(error, APP_TITLE, wx.ICON_ERROR)
+            return
+        assert result is not None
+        summary = (
+            "候选错词挖掘完成："
+            f"{result['srt_files']} 个 SRT，"
+            f"{result['cue_count']} 条字幕，"
+            f"{result['draft_rule_count']} 条高置信草稿规则。\n\n"
+            f"输出目录：\n{result['output_dir']}"
+        )
+        self.status_label.SetLabel(summary.splitlines()[0])
+        self._append_log(summary)
+        wx.MessageBox(summary, APP_TITLE, wx.ICON_INFORMATION)
 
     def _handle_status(self, row_id: int, state: str, detail: str) -> None:
         index = self.row_index.get(row_id)
@@ -891,6 +1088,13 @@ class BatchFrame(wx.Frame):
                     )
                 elif kind == "batch_done":
                     self._handle_done(event_data[1], event_data[2])
+                elif kind == "mining_log":
+                    self._append_log(event_data[1])
+                elif kind == "mining_done":
+                    self._handle_mining_done(
+                        event_data[1],
+                        event_data[2],
+                    )
         except queue.Empty:
             pass
 
@@ -929,9 +1133,9 @@ class BatchFrame(wx.Frame):
             self.list_ctrl.SetItem(index, 2, text)
 
     def _on_close(self, event) -> None:
-        if self.running:
+        if self.running or self.mining:
             wx.MessageBox(
-                "批处理正在执行。请先点击“停止队列”，等待清理完成后再关闭。",
+                "任务正在执行，请等待完成后再关闭。",
                 APP_TITLE,
                 wx.ICON_WARNING,
             )

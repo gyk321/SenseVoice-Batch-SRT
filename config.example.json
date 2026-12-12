@@ -12,6 +12,7 @@
   "language": "zh",
   "dynaudnorm": false,
   "postprocess_rules_path": "",
+  "candidate_target_words": [],
   "force": false,
   "max_retries": 1
 }

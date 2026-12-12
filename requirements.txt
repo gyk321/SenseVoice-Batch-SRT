@@ -1,4 +1,5 @@
 numpy
+pypinyin
 sherpa-onnx
 wxpython
 pyinstaller
